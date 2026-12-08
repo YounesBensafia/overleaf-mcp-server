@@ -1,6 +1,6 @@
 import base64
 import os
-import shutil
+import stat
 import unittest
 from contextlib import nullcontext
 from multiprocessing import Event, Process
@@ -395,12 +395,44 @@ class TestOverleafClient(unittest.TestCase):
         with TemporaryDirectory() as directory:
             client = self._create_bare_client(Path(directory), "token-for-test")
             cache_path = Path(client._project_path(PROJECT_ID))
-            shutil.rmtree(cache_path / ".git")
+            OverleafClient._remove_cache(str(cache_path / ".git"))
             (cache_path / ".git").mkdir()
 
             client.ensure_repo(PROJECT_ID)
 
             self.assertEqual(client.read_file("main.tex", PROJECT_ID), "initial\n")
+
+    def test_remove_cache_deletes_readonly_files(self):
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "cache"
+            pack_dir = target / ".git" / "objects" / "pack"
+            pack_dir.mkdir(parents=True)
+            pack_file = pack_dir / "pack-test.idx"
+            pack_file.write_bytes(b"pack")
+            os.chmod(pack_file, stat.S_IRUSR)
+            os.chmod(pack_dir, stat.S_IRUSR | stat.S_IXUSR)
+
+            OverleafClient._remove_cache(str(target))
+
+            self.assertFalse(target.exists())
+
+    def test_corrupt_cache_recovery_does_not_recurse_infinitely(self):
+        with TemporaryDirectory() as directory:
+            client = OverleafClient(
+                repo_dir=directory,
+                token="token-for-test",
+                default_project_id=PROJECT_ID,
+            )
+            cache_path = Path(client._project_path(PROJECT_ID))
+            (cache_path / ".git").mkdir(parents=True)
+
+            with (
+                patch.object(client, "_remove_cache") as mock_remove,
+                self.assertRaisesRegex(RuntimeError, "Failed to recover"),
+            ):
+                client.ensure_repo(PROJECT_ID)
+
+            mock_remove.assert_called_once_with(str(cache_path))
 
     def test_failed_push_forces_next_read_to_sync_remote(self):
         token = "token-for-test"

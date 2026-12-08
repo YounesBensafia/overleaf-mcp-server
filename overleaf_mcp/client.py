@@ -1,11 +1,13 @@
 import base64
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from typing import Any
 
 import git
 from filelock import FileLock, Timeout
@@ -169,61 +171,81 @@ class OverleafClient:
                 os.remove(tmp)
             raise
 
-    def _sync_unlocked(self, project_id: str, force: bool) -> str:
+    def _sync_unlocked(self, project_id: str, force: bool, _recovered: bool = False) -> str:
         path = self._project_path(project_id)
         env = self._git_env()
 
         if not os.path.isdir(os.path.join(path, ".git")):
+            if os.path.exists(path):
+                self._remove_cache(path)
             try:
-                with self._scrubbed():
+                with (
+                    self._scrubbed(),
                     git.Repo.clone_from(
                         self._remote_url(project_id),
                         path,
                         env=env,
                         kill_after_timeout=GIT_CLONE_TIMEOUT,
+                    ) as repo,
+                    repo.git.custom_environment(**env),
+                ):
+                    repo.git.remote("set-url", "origin", self._remote_url(project_id))
+                    repo.git.config(
+                        "--replace-all",
+                        "remote.origin.fetch",
+                        "+refs/heads/*:refs/remotes/origin/*",
                     )
-                    repo = git.Repo(path)
-                    with self._scrubbed(), repo.git.custom_environment(**env):
-                        repo.git.remote("set-url", "origin", self._remote_url(project_id))
-                        repo.git.config(
-                            "--replace-all",
-                            "remote.origin.fetch",
-                            "+refs/heads/*:refs/remotes/origin/*",
-                        )
-                        with suppress(git.GitCommandError):
-                            repo.git.remote("set-head", "origin", "--auto")
+                    with suppress(git.GitCommandError):
+                        repo.git.remote("set-head", "origin", "--auto")
             except BaseException:
-                self._remove_cache(path)
+                with suppress(OSError):
+                    self._remove_cache(path)
                 raise
         else:
             age = time.monotonic() - self._last_sync.get(project_id, float("-inf"))
             if not force and age < self._sync_ttl:
                 return path
             try:
-                repo = git.Repo(path)
-            except (git.InvalidGitRepositoryError, git.NoSuchPathError):
-                self._remove_cache(path)
-                return self._sync_unlocked(project_id, force=True)
-            try:
-                with self._scrubbed(), repo.git.custom_environment(**env):
+                with git.Repo(path) as repo, self._scrubbed(), repo.git.custom_environment(**env):
                     repo.git.fetch("origin", kill_after_timeout=GIT_NET_TIMEOUT)
                     branch = self._branch(repo)
                     repo.git.reset("--hard", f"origin/{branch}")
                     repo.git.clean("-fd")
+            except (git.InvalidGitRepositoryError, git.NoSuchPathError):
+                if _recovered:
+                    raise RuntimeError(
+                        f"Failed to recover corrupted Overleaf cache at '{path}'."
+                    ) from None
+                self._remove_cache(path)
+                return self._sync_unlocked(project_id, force=True, _recovered=True)
             except RuntimeError as exc:
-                if str(exc).startswith("Remote branch"):
+                if str(exc).startswith("Remote branch") or _recovered:
                     raise
                 self._remove_cache(path)
-                return self._sync_unlocked(project_id, force=True)
+                return self._sync_unlocked(project_id, force=True, _recovered=True)
 
         self._last_sync[project_id] = time.monotonic()
         return path
 
     @staticmethod
     def _remove_cache(path: str) -> None:
+        def _handle_readonly(func: Callable[[str], Any], target: str, exc: BaseException) -> None:
+            if not isinstance(exc, PermissionError):
+                raise exc
+            parent = os.path.dirname(target)
+            if parent:
+                with suppress(OSError):
+                    os.chmod(parent, stat.S_IRWXU)
+            mode = stat.S_IRWXU if os.path.isdir(target) else stat.S_IRUSR | stat.S_IWUSR
+            with suppress(OSError):
+                os.chmod(target, mode)
+            func(target)
+
         if os.path.isdir(path):
-            shutil.rmtree(path, ignore_errors=True)
+            shutil.rmtree(path, onexc=_handle_readonly)
         elif os.path.exists(path):
+            with suppress(OSError):
+                os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
             os.remove(path)
 
     def ensure_repo(self, project_id: str | None = None) -> str:
